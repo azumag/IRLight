@@ -21,12 +21,14 @@ DB、Workflows、DNS、provider、配信・メディア処理は実装してい�
 直接依存をexact pin、解決済み依存を `package-lock.json` へ記録します。
 
 - Node.js `24.19.0`（`.node-version`、CIで同一版） / npm `11.9.0`
-- `cf` `1.0.0-beta.14`
-- `@cloudflare/vite-plugin` `2.0.0-beta.sha-91c870c02`（cf-native 2.0 beta）
+- `cf` `1.1.0`
+- `@cloudflare/vite-plugin` `2.0.3`（cf-native 2.0）
 - Vite `8.3.4` / TypeScript `7.0.2` / `@types/node` `24.19.2`
 - Workers compatibility date `2026-10-01`
 
-CLI / plugin はbetaです。更新はexact pinとlockfileを同時にreviewし、下記検証を再実行してください。
+2026-12-16 UTC: `ws` advisory（miniflare 経由）で `npm audit --audit-level=high` が失敗したため、`cf` と `@cloudflare/vite-plugin` を同時に上げた。
+
+更新はexact pinとlockfileを同時にreviewし、下記検証を再実行してください。
 stable 1.x plugin は Wrangler をpeer dependencyに持つため、この雛形では採用しません。
 現lockfileには Wrangler がありません。Node toolchain advisory は専用CIの `npm audit --audit-level=high` で検査します。
 既存Python dependency audit、Docker CI、update policyは変更しません。
