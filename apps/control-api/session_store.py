@@ -55,6 +55,36 @@ ACTIVE_STATES = {
 TERMINAL_STATES = {"STOPPED", "FINISHED", "FAILED"}
 CAPACITY_STATES = ACTIVE_STATES | {"STOPPING", "FAILED_CLEANUP"}
 SESSION_EVENT_LIMIT = 1000
+# irlight#93: user-api events are owner-controlled input. Without a separate
+# cap, mass posting evicts the internal audit trail (session.failed etc.) from
+# the shared retention window. Cap user-authored events so the newest
+# SESSION_EVENT_LIMIT - USER_EVENT_RETENTION_LIMIT internal events always
+# survive regardless of user posting volume.
+USER_EVENT_RETENTION_LIMIT = 200
+
+def _enforce_event_retention(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Trim the event log without letting user posts evict the internal audit.
+
+    irlight#93: user-api events are capped at USER_EVENT_RETENTION_LIMIT by
+    dropping the oldest user-authored events first. Only afterwards is the
+    overall SESSION_EVENT_LIMIT window applied. Because the user cap is
+    strictly smaller than the window, the newest
+    SESSION_EVENT_LIMIT - USER_EVENT_RETENTION_LIMIT non-user events are
+    guaranteed to survive any volume of user posting. Sequence numbers stay
+    monotonic; evicted entries surface as gaps through earliest_sequence in
+    the pagination contract, which already exposes them.
+    """
+    user_positions = [
+        index
+        for index, entry in enumerate(events)
+        if isinstance(entry, dict) and entry.get("origin") == "user-api"
+    ]
+    excess = len(user_positions) - USER_EVENT_RETENTION_LIMIT
+    if excess > 0:
+        drop = frozenset(user_positions[:excess])
+        events = [entry for index, entry in enumerate(events) if index not in drop]
+    return events[-SESSION_EVENT_LIMIT:]
+
 MEDIA_CONTROL_AUDIO_DESIRED_MODES = frozenset({"LIVE", "MUTED"})
 MEDIA_CONTROL_AUDIO_ACTUAL_MODES = frozenset(
     {"LIVE", "MUTED", "SILENT_FALLBACK", "APPLYING", "FAILED"}
@@ -719,7 +749,7 @@ class SessionStore:
         }
         events = list(session.get("events", []))
         events.append(event)
-        session["events"] = events[-SESSION_EVENT_LIMIT:]
+        session["events"] = _enforce_event_retention(events)
         session["next_event_seq"] = sequence + 1
         return dict(event)
 
