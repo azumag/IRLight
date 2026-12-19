@@ -57,7 +57,17 @@ class SessionMediaControlStoreTest(unittest.TestCase):
                     "command_id": None,
                     "idempotency_key": None,
                     "updated_at": record["media_control"]["audio"]["updated_at"],
-                }
+                },
+                # Issue #94: video channel（AUTO が既定）。
+                "video": {
+                    "desired_mode": "AUTO",
+                    "actual_mode": "LIVE",
+                    "standby_reason": None,
+                    "version": 0,
+                    "command_id": None,
+                    "idempotency_key": None,
+                    "updated_at": record["media_control"]["video"]["updated_at"],
+                },
             },
         )
 

@@ -89,6 +89,16 @@ MEDIA_CONTROL_AUDIO_DESIRED_MODES = frozenset({"LIVE", "MUTED"})
 MEDIA_CONTROL_AUDIO_ACTUAL_MODES = frozenset(
     {"LIVE", "MUTED", "SILENT_FALLBACK", "APPLYING", "FAILED"}
 )
+# Issue #94: video desired is the operator's final state. ``AUTO`` delegates
+# the live/standby choice to the existing input-health rules; ``FORCE_STANDBY``
+# is an explicit manual pin the operator must clear themselves.
+MEDIA_CONTROL_VIDEO_DESIRED_MODES = frozenset({"AUTO", "FORCE_STANDBY"})
+# ``UNKNOWN`` is reserved for states the Node cannot yet confirm (follow-up
+# slices); it is accepted by validation so persisted records stay readable.
+MEDIA_CONTROL_VIDEO_ACTUAL_MODES = frozenset(
+    {"LIVE", "STANDBY", "APPLYING", "UNKNOWN", "FAILED"}
+)
+MEDIA_CONTROL_VIDEO_STANDBY_REASONS = frozenset({"USER_REQUEST"})
 UNUSABLE_MEDIA_REASONS = {"VIDEO_TIMEOUT", "AUDIO_TIMEOUT"}
 FORMAT_REJECTION_REASONS = {
     "VIDEO_CODEC_UNSUPPORTED",
@@ -282,7 +292,16 @@ def _default_media_control(now: float) -> dict[str, Any]:
             "command_id": None,
             "idempotency_key": None,
             "updated_at": now,
-        }
+        },
+        "video": {
+            "desired_mode": "AUTO",
+            "actual_mode": "LIVE",
+            "standby_reason": None,
+            "version": 0,
+            "command_id": None,
+            "idempotency_key": None,
+            "updated_at": now,
+        },
     }
 
 
@@ -589,6 +608,65 @@ class SessionStore:
                     "updated_at",
                     context="Session media-control audio",
                 )
+                # Issue #94: video is optional for backwards compatibility with
+                # records written before the video slice existed; it is
+                # backfilled on first command. When present it must be valid.
+                video = media_control.get("video")
+                if video is not None:
+                    if not isinstance(video, dict):
+                        raise SessionStateError(
+                            "Session state record has invalid media_control video"
+                        )
+                    desired_mode = _require_nonempty_string(
+                        video,
+                        "desired_mode",
+                        context="Session media-control video",
+                    )
+                    if desired_mode not in MEDIA_CONTROL_VIDEO_DESIRED_MODES:
+                        raise SessionStateError(
+                            "Session media-control video has unknown desired_mode"
+                        )
+                    actual_mode = _require_nonempty_string(
+                        video,
+                        "actual_mode",
+                        context="Session media-control video",
+                    )
+                    if actual_mode not in MEDIA_CONTROL_VIDEO_ACTUAL_MODES:
+                        raise SessionStateError(
+                            "Session media-control video has unknown actual_mode"
+                        )
+                    standby_reason = video.get("standby_reason")
+                    if standby_reason is not None and (
+                        not isinstance(standby_reason, str)
+                        or standby_reason not in MEDIA_CONTROL_VIDEO_STANDBY_REASONS
+                    ):
+                        raise SessionStateError(
+                            "Session media-control video has unknown standby_reason"
+                        )
+                    _require_nonnegative_int(
+                        video,
+                        "version",
+                        context="Session media-control video",
+                    )
+                    command_id = video.get("command_id")
+                    if command_id is not None and not isinstance(command_id, str):
+                        raise SessionStateError(
+                            "Session media-control video has invalid command_id"
+                        )
+                    idempotency_key = video.get("idempotency_key")
+                    if idempotency_key is not None and (
+                        not isinstance(idempotency_key, str)
+                        or not idempotency_key
+                        or len(idempotency_key) > 200
+                    ):
+                        raise SessionStateError(
+                            "Session media-control video has invalid idempotency_key"
+                        )
+                    _require_finite_number(
+                        video,
+                        "updated_at",
+                        context="Session media-control video",
+                    )
 
     @staticmethod
     def _validate_cleanup_leases(leases: dict[Any, Any]) -> None:
@@ -1422,6 +1500,123 @@ class SessionStore:
                 "actual_mode": audio["actual_mode"],
                 "version": audio["version"],
                 "command_id": audio["command_id"],
+            }
+
+    def set_video_desired(
+        self,
+        session_id: str,
+        *,
+        mode: str,
+        expected_version: int,
+        idempotency_key: str,
+        operator: str,
+        occurred_at: float | None = None,
+    ) -> dict[str, Any]:
+        """Accept a final-state video command for one Session (Issue #94).
+
+        Same command contract as audio (#15): a PUT of the desired final
+        state, not a toggle. ``FORCE_STANDBY`` pins the Session to the standby
+        screen until the operator explicitly returns to ``AUTO``; restarting
+        or reconnecting any component must not clear the pin, so the desired
+        state is persisted inside the same authority transaction as the
+        ``media_control.video.requested`` internal event. ``standby_reason``
+        becomes ``USER_REQUEST`` while pinned and is cleared on ``AUTO``;
+        input-health reasons (``INGEST_UNAVAILABLE``) are written by the
+        Node-side application slice, not here. ``actual_mode`` becomes
+        ``APPLYING`` whenever the new desired differs from the last confirmed
+        state, so an accepted-but-unapplied command is never reported as if
+        the Node already switched. Video and audio are independent channels:
+        neither command mutates the other channel's desired state.
+        """
+
+        if mode not in MEDIA_CONTROL_VIDEO_DESIRED_MODES:
+            raise ValueError("video mode must be AUTO or FORCE_STANDBY")
+        if isinstance(expected_version, bool) or not isinstance(
+            expected_version, int
+        ) or expected_version < 0:
+            raise ValueError("expected_version must be a non-negative integer")
+        if (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key
+            or len(idempotency_key) > 200
+        ):
+            raise ValueError("Idempotency-Key is required and must be <= 200 chars")
+
+        current = (
+            _validated_now(context="Session media-control clock")
+            if occurred_at is None
+            else _validated_timestamp(
+                occurred_at,
+                error="Session media-control command has invalid occurred_at",
+            )
+        )
+        with self._state_lock(exclusive=True):
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise KeyError(session_id)
+            if session.get("status") in TERMINAL_STATES:
+                raise MediaControlNotRunning("session is not running")
+
+            media_control = session.get("media_control")
+            if not isinstance(media_control, dict):
+                media_control = _default_media_control(current)
+                session["media_control"] = media_control
+            video = media_control.get("video")
+            if not isinstance(video, dict):
+                video = _default_media_control(current)["video"]
+                media_control["video"] = video
+
+            response = {
+                "desired_mode": video["desired_mode"],
+                "actual_mode": video["actual_mode"],
+                "standby_reason": video.get("standby_reason"),
+                "version": video["version"],
+                "command_id": video["command_id"],
+            }
+            if video["idempotency_key"] == idempotency_key:
+                if video["desired_mode"] != mode:
+                    raise MediaControlIdempotencyConflict(
+                        "Idempotency-Key was already used for another mode"
+                    )
+                return response
+            if expected_version != video["version"]:
+                raise MediaControlVersionConflict(response)
+
+            video["desired_mode"] = mode
+            video["version"] += 1
+            video["command_id"] = str(uuid.uuid4())
+            video["idempotency_key"] = idempotency_key
+            video["updated_at"] = current
+            # 手動固定の理由は利用者の明示操作だけが立てる。AUTO へ戻すときは
+            # 手動理由を必ず解除する（入力健全性に由来する STANDBY 継続は
+            # Node 側スライスが actual と理由を別途確認する）。
+            video["standby_reason"] = (
+                "USER_REQUEST" if mode == "FORCE_STANDBY" else None
+            )
+            expected_actual = "STANDBY" if mode == "FORCE_STANDBY" else "LIVE"
+            if video["actual_mode"] != expected_actual:
+                video["actual_mode"] = "APPLYING"
+            session["updated_at"] = current
+            self._append_event_locked(
+                session,
+                event_type="media_control.video.requested",
+                reason_code=None,
+                payload={
+                    "command_id": video["command_id"],
+                    "desired_mode": mode,
+                    "version": video["version"],
+                    "operator_user_id": operator,
+                },
+                origin="control-api",
+                occurred_at=current,
+            )
+            self._persist()
+            return {
+                "desired_mode": mode,
+                "actual_mode": video["actual_mode"],
+                "standby_reason": video["standby_reason"],
+                "version": video["version"],
+                "command_id": video["command_id"],
             }
 
     def bind_node(

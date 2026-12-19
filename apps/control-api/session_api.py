@@ -311,6 +311,11 @@ class MediaControlAudioRequest(BaseModel):
     expected_version: int = Field(ge=0)
 
 
+class MediaControlVideoRequest(BaseModel):
+    mode: Literal["AUTO", "FORCE_STANDBY"]
+    expected_version: int = Field(ge=0)
+
+
 @router.put("/{session_id}/media-control/audio")
 def set_session_audio(
     session_id: str,
@@ -333,6 +338,63 @@ def set_session_audio(
         )
     try:
         return _session_store().set_audio_desired(
+            session_id,
+            mode=command.mode,
+            expected_version=command.expected_version,
+            idempotency_key=idempotency_key,
+            operator=str(current_user["id"]),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="unknown session") from exc
+    except MediaControlNotRunning as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": "SESSION_NOT_RUNNING"}
+        ) from exc
+    except MediaControlIdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": "IDEMPOTENCY_CONFLICT"}
+        ) from exc
+    except MediaControlVersionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "VERSION_CONFLICT",
+                "current_version": exc.current["version"],
+                "current_mode": exc.current["desired_mode"],
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except SessionStateError as exc:
+        raise _session_state_unavailable(exc) from exc
+
+
+@router.put("/{session_id}/media-control/video")
+def set_session_video(
+    session_id: str,
+    command: MediaControlVideoRequest,
+    current_user: CurrentUser,
+    _csrf: Csrf = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> dict[str, Any]:
+    """Final-state video command for one Session (Issue #94, CP-side slice).
+
+    ``FORCE_STANDBY`` pins the Session to the standby screen until the
+    operator explicitly returns to ``AUTO``; the pin is persisted and is not
+    cleared by browser/CP/Node restarts or reconnects, and is never carried
+    into a new Session. Desired state is persisted immediately;
+    ``actual_mode`` stays ``APPLYING`` until the Media Node confirms
+    application in a follow-up slice. This is a PUT of the final state, not
+    a toggle, and it does not change the audio channel.
+    """
+
+    _owned_session(session_id, str(current_user["id"]))
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=400, detail="Idempotency-Key header is required"
+        )
+    try:
+        return _session_store().set_video_desired(
             session_id,
             mode=command.mode,
             expected_version=command.expected_version,
