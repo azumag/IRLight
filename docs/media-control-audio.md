@@ -69,9 +69,11 @@ the state change.
 
 ## Follow-up work (not in this slice)
 
-- delivering `desired_mode` to the Media Node and recording
-  `media_control.audio.applied` / `media_control.audio.failed` /
-  `media_control.audio.reconciled` with reason codes;
-- `SILENT_FALLBACK` actual reporting and pipeline-time measurements;
+- ~~delivering `desired_mode` to the Media Node and recording
+  `media_control.audio.applied`~~ — the heartbeat reconcile loop now delivers
+  the command and confirms matched ACKs (`docs/media-control-node-reconcile.md`);
+  `media_control.audio.failed` / `media_control.audio.reconciled` with reason
+  codes remain open;
+- `SILENT_FALLBACK` pipeline-time measurements;
 - the Web UI mute control reading `desired_mode`/`actual_mode`;
 - silent-AAC switch quality verification on real outputs.

@@ -36,6 +36,12 @@ from egress_destination import EgressDestinationError, build_egress_url
 from fake_provider_for_api import default_store, provider_mode
 from pipeline_health import apply_pipeline_health
 from session_store import ACTIVE_STATES
+from media_control_delivery import (
+    MediaControlDeliveryError,
+    heartbeat_audio_observation,
+    heartbeat_media_control_response,
+    session_audio_command,
+)
 from state_safety import load_json_authority, mark_initialized, was_initialized
 
 
@@ -265,6 +271,10 @@ class HeartbeatRequest(StrictRequest):
     ingest: IngestObservationRequest | None = None
     egress: EgressObservationRequest | None = None
     relay_client: RelayClientObservationRequest | None = None
+    # Media-control ACK envelope (Issue #15): arbitrary nested JSON validated
+    # by media_control_delivery rather than pydantic shape, because a malformed
+    # observation must be isolated instead of rejecting the lifecycle heartbeat.
+    media_control: dict[str, Any] | None = None
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1459,6 +1469,31 @@ def _bootstrap_response(
     if egress_mode == "DIRECT_PUSH" and egress_url and not peer_ip:
         raise HTTPException(status_code=409, detail="verified destination peer IP is unavailable")
 
+    # Seed the assigned Session's current final-state audio command so a Node
+    # reconnecting mid-command does not resurrect LIVE audio (Issue #15).
+    # Without an assignment keep the legacy static initial mode. Corrupt
+    # command authority must not break bootstrap: the Node keeps its last
+    # valid authority and converges through heartbeat reconciliation instead.
+    audio_seed: dict[str, Any] = {
+        "audio_mode": os.getenv("NODE_INITIAL_AUDIO_MODE", "LIVE"),
+        "audio_version": 0,
+        "audio_command_id": None,
+        "audio_idempotency_key": None,
+        "audio_updated_at": response_updated_at,
+    }
+    if assigned_session is not None:
+        try:
+            command = session_audio_command(assigned_session)
+            audio_seed = {
+                "audio_mode": command["desired_mode"],
+                "audio_version": command["version"],
+                "audio_command_id": command["command_id"],
+                "audio_idempotency_key": command["idempotency_key"],
+                "audio_updated_at": command["updated_at"],
+            }
+        except MediaControlDeliveryError:
+            pass
+
     return {
         "node_id": node["node_id"],
         "session_id": node["session_id"],
@@ -1467,11 +1502,7 @@ def _bootstrap_response(
         "absolute_deadline": node["absolute_deadline"],
         "egress_url": egress_url,
         "egress_verified_peer_ip": peer_ip,
-        "audio_mode": os.getenv("NODE_INITIAL_AUDIO_MODE", "LIVE"),
-        "audio_version": 0,
-        "audio_command_id": None,
-        "audio_idempotency_key": None,
-        "audio_updated_at": response_updated_at,
+        **audio_seed,
         "egress_mode": egress_mode,
         "media_mtx_config_ref": "config/mediamtx.yml",
         "node_access_token": node_access_token,
@@ -1592,6 +1623,23 @@ def _heartbeat_locked(
                 node.pop("relay_client_session_event_error", None)
             except (KeyError, RuntimeError) as exc:
                 node["relay_client_session_event_error"] = str(exc)[:200]
+    if request.media_control is not None and node.get("session_assigned"):
+        try:
+            audio_observation = heartbeat_audio_observation(request.media_control)
+            if audio_observation is not None:
+                default_store().apply_media_control_audio_observation(
+                    str(node["session_id"]),
+                    node_id=node_id,
+                    observation=audio_observation,
+                    occurred_at=observed_at,
+                )
+            node.pop("media_control_session_event_error", None)
+        except MediaControlDeliveryError as exc:
+            # A malformed ACK envelope must neither confirm anything nor break
+            # the lifecycle heartbeat; surface it on the Node authority instead.
+            node["media_control_session_event_error"] = str(exc)[:200]
+        except (KeyError, RuntimeError) as exc:
+            node["media_control_session_event_error"] = str(exc)[:200]
     if node.get("session_assigned"):
         try:
             apply_pipeline_health(
@@ -1608,7 +1656,24 @@ def _heartbeat_locked(
             node["pipeline_session_event_error"] = str(exc)[:200]
     _write_authority(authority)
 
-    return {"desired_state": node.get("desired_state", "RUNNING")}
+    response: dict[str, Any] = {"desired_state": node.get("desired_state", "RUNNING")}
+    if node.get("session_assigned"):
+        # Deliver the current final-state command with the heartbeat so the
+        # Node reconciles toward it (Issue #15). Read outside the Session
+        # transaction: a slightly stale command is safe because the Node only
+        # ever applies strictly newer versions.
+        try:
+            assigned = default_store().get(str(node["session_id"]))
+            if assigned is not None:
+                response["media_control"] = heartbeat_media_control_response(assigned)
+        except (MediaControlDeliveryError, RuntimeError) as exc:
+            # Corrupt command authority must not take the heartbeat down; the
+            # Node keeps its last valid command in that case.
+            node["media_control_delivery_error"] = str(exc)[:200]
+            # The main authority write already happened above; persist this
+            # rare surfacing explicitly.
+            _write_authority(authority)
+    return response
 
 
 @router.post("/nodes/{node_id}/stop")
