@@ -815,6 +815,7 @@ class SessionStore:
         payload: dict[str, Any],
         origin: str,
         occurred_at: float,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         occurred_at = _validated_timestamp(
             occurred_at,
@@ -829,6 +830,8 @@ class SessionStore:
             "occurred_at": occurred_at,
             "origin": origin[:50],
         }
+        if idempotency_key is not None:
+            event["idempotency_key"] = idempotency_key[:200]
         events = list(session.get("events", []))
         events.append(event)
         session["events"] = _enforce_event_retention(events)
@@ -1377,7 +1380,17 @@ class SessionStore:
         payload: dict[str, Any] | None = None,
         origin: str = "control-api",
         occurred_at: float | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        """Append one event, deduplicating user retries by idempotency key.
+
+        When ``idempotency_key`` is given, a retry of the same POST (client
+        timeout, double submit) returns the already recorded event unchanged
+        instead of duplicating the row. The key is scoped to this session and
+        origin, and its memory lives with the event row itself: once
+        retention evicts the original event the key may be reused, which is
+        consistent with the documented bounded-retention contract.
+        """
         current = (
             _validated_now(context="Session event clock")
             if occurred_at is None
@@ -1390,6 +1403,13 @@ class SessionStore:
             session = self._sessions.get(session_id)
             if session is None:
                 raise KeyError(session_id)
+            if idempotency_key is not None:
+                for existing in session.get("events", []):
+                    if (existing.get("origin") == origin
+                            and existing.get("idempotency_key") == idempotency_key):
+                        replay = dict(existing)
+                        replay["deduplicated"] = True
+                        return replay
             event = self._append_event_locked(
                 session,
                 event_type=event_type,
@@ -1397,6 +1417,7 @@ class SessionStore:
                 payload=dict(payload or {}),
                 origin=origin,
                 occurred_at=current,
+                idempotency_key=idempotency_key,
             )
             session["updated_at"] = current
             self._persist()

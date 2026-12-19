@@ -268,7 +268,13 @@ def add_session_event(
     request: SessionEventRequest,
     current_user: CurrentUser,
     _csrf: Csrf = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> dict[str, Any]:
+    # Optional dedup key for user notes (irlight#93): unlike the media-control
+    # commands this endpoint stayed keyless historically, so the header is not
+    # required -- clients that do send one get replay-safe retries.
+    if idempotency_key is not None and not 1 <= len(idempotency_key) <= 200:
+        raise HTTPException(status_code=400, detail="Idempotency-Key is too long")
     _owned_session(session_id, str(current_user["id"]))
     try:
         validate_user_event_type(request.type)
@@ -298,6 +304,7 @@ def add_session_event(
             event_type=request.type,
             reason_code=request.reason_code,
             payload=request.payload,
+            idempotency_key=idempotency_key,
             origin="user-api",
         )
     except KeyError as exc:
