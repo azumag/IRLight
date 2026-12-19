@@ -36,5 +36,19 @@ consumer that normalizes event names. Rejection is HTTP 422 with fixed code
 `USER_EVENT_TYPE_RESERVED`. Other custom user event names remain accepted for
 compatibility; this change does not yet narrow the endpoint to only `user.note`.
 
-User events and internal audit events still share the retained event ring today;
-separating their retention remains follow-up work under Issue #93.
+User events are capped at 200 retained entries inside the shared event ring so
+mass posting cannot evict the newest 800 internal audit events (retention
+separation, Issue #93). Owner/session-scoped rate limits (burst and sustained)
+further bound posting frequency with HTTP 429 `USER_EVENT_RATE_LIMITED`.
+
+## Retry deduplication
+
+`POST /v1/sessions/{id}/events` accepts an optional `Idempotency-Key` header
+(at most 200 characters). A retry that repeats the same key within the same
+session and origin returns the originally recorded event with a
+`deduplicated: true` marker instead of appending a duplicate row, so a client
+timeout or double submit cannot fork the user note history. The key is stored
+on the event row itself: once retention evicts the original event the same key
+may be used again, consistent with the bounded-retention contract. The header
+is optional for backwards compatibility; clients that omit it keep the
+historical append-always behavior.

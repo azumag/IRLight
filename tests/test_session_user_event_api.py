@@ -90,6 +90,7 @@ class SessionUserEventApiTest(unittest.TestCase):
             event_type="user.note",
             reason_code="USER_CONTEXT",
             payload={"note": "stream starts soon"},
+            idempotency_key=None,
             origin="user-api",
         )
 
