@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import Any
 
 from state_safety import load_json_authority, mark_initialized, was_initialized
+from media_control_delivery import (
+    classify_audio_observation,
+    normalize_audio_observation,
+)
 
 
 SESSION_STATES = {
@@ -1618,6 +1622,76 @@ class SessionStore:
                 "version": video["version"],
                 "command_id": video["command_id"],
             }
+
+    def apply_media_control_audio_observation(
+        self,
+        session_id: str,
+        *,
+        node_id: str,
+        observation: dict[str, Any],
+        occurred_at: float | None = None,
+    ) -> str:
+        """Apply a Node audio-control ACK inside one authority transaction.
+
+        Classification happens inside the exclusive lock so a heartbeat that
+        was in flight while the operator issued a newer command can never roll
+        the confirmed state backward. Only a ``matched`` observation — same
+        version and same command id as the persisted command — may confirm the
+        actual mode, and ``media_control.audio.applied`` is recorded once per
+        confirmed transition. Reordering, duplication, or loss of heartbeats
+        is safe: stale/future/mismatched observations are classified but never
+        mutate authority.
+        """
+
+        current = (
+            _validated_now(context="Session media-control observation clock")
+            if occurred_at is None
+            else _validated_timestamp(
+                occurred_at,
+                error="Session media-control observation has invalid occurred_at",
+            )
+        )
+        with self._state_lock(exclusive=True):
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise KeyError(session_id)
+            if session.get("node_id") != node_id:
+                raise RuntimeError("node is not assigned to session")
+            if session.get("status") not in ACTIVE_STATES:
+                return "inactive"
+            media_control = session.get("media_control")
+            if not isinstance(media_control, dict):
+                media_control = _default_media_control(current)
+                session["media_control"] = media_control
+            elif not isinstance(media_control.get("audio"), dict):
+                media_control["audio"] = _default_media_control(current)["audio"]
+            classification = classify_audio_observation(session, observation)
+            if classification != "matched":
+                return classification
+            normalized = normalize_audio_observation(observation)
+            audio = media_control["audio"]
+            observed_mode = normalized["actual_mode"]
+            if audio["actual_mode"] == observed_mode:
+                # No transition to confirm; heartbeats are frequent, so the
+                # repeat ACK must not rewrite authority every time.
+                return "matched"
+            audio["actual_mode"] = observed_mode
+            session["updated_at"] = current
+            self._append_event_locked(
+                session,
+                event_type="media_control.audio.applied",
+                reason_code=None,
+                payload={
+                    "command_id": audio["command_id"],
+                    "actual_mode": observed_mode,
+                    "version": audio["version"],
+                    "node_id": node_id,
+                },
+                origin="node-agent",
+                occurred_at=current,
+            )
+            self._persist()
+            return "matched"
 
     def bind_node(
         self,
