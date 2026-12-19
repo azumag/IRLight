@@ -21,11 +21,16 @@ from egress_destination import EgressDestinationError, build_egress_url
 from entitlement_store import EntitlementStateError, default_entitlement_store
 from fake_provider_for_api import default_provider, default_store, provider_mode
 from session_event_policy import (
+    USER_EVENT_RATE_LIMITED_CODE,
     USER_EVENT_TYPE_RESERVED_CODE,
     UserEventPayloadError,
     UserEventTypeError,
     validate_user_event_payload,
     validate_user_event_type,
+)
+from session_event_rate_limit import (
+    UserEventRateLimitExceeded,
+    enforce_user_event_rate_limit,
 )
 from session_store import (
     SESSION_EVENT_LIMIT,
@@ -278,6 +283,14 @@ def add_session_event(
         raise HTTPException(
             status_code=422,
             detail={"code": "USER_EVENT_PAYLOAD_INVALID"},
+        ) from exc
+    try:
+        enforce_user_event_rate_limit(str(current_user["id"]), session_id)
+    except UserEventRateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": USER_EVENT_RATE_LIMITED_CODE},
+            headers={"Retry-After": str(max(1, int(exc.retry_after_seconds)))},
         ) from exc
     try:
         return _session_store().append_event(
