@@ -17,6 +17,7 @@ USER_EVENT_MAX_DEPTH = 8
 USER_EVENT_MAX_ELEMENTS = 128
 USER_EVENT_REQUEST_TOO_LARGE_CODE = "USER_EVENT_REQUEST_TOO_LARGE"
 USER_EVENT_TYPE_RESERVED_CODE = "USER_EVENT_TYPE_RESERVED"
+USER_EVENT_RATE_LIMITED_CODE = "USER_EVENT_RATE_LIMITED"
 # Internal producers currently use these dotted namespaces. User-authored
 # events may keep custom names for compatibility, but must not impersonate
 # lifecycle/ingest/egress/media-control facts that trusted producers emit.
