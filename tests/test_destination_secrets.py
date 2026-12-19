@@ -158,7 +158,8 @@ class DestinationSecretStoreTest(unittest.TestCase):
 
             for now in (-1.0, float("nan"), float("inf"), float("-inf"), 10**400):
                 with self.subTest(now=now):
-                    with patch.object(store.fernet, "encrypt") as encrypt:
+                    with patch.object(store, "fernet") as fernet_mock:
+                        encrypt = fernet_mock.encrypt
                         with self.assertRaisesRegex(
                             DestinationSecretError, "invalid timestamp"
                         ):
@@ -181,7 +182,8 @@ class DestinationSecretStoreTest(unittest.TestCase):
             store = DestinationSecretStore(tmp, master_key=Fernet.generate_key())
             path = Path(tmp, "destination_secrets.json")
             with patch("destination_secret_store.time.time", return_value=-1.0):
-                with patch.object(store.fernet, "encrypt") as encrypt:
+                with patch.object(store, "fernet") as fernet_mock:
+                    encrypt = fernet_mock.encrypt
                     with self.assertRaisesRegex(
                         DestinationSecretError, "invalid timestamp"
                     ):
