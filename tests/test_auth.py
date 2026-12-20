@@ -191,6 +191,34 @@ class AuthStoreTest(unittest.TestCase):
         with self.assertRaises(InvalidCredentials):
             authenticate_user(email="nobody@example.com", password="whatever1")
 
+    def test_password_work_is_bounded_for_login_and_duplicate_registration(self) -> None:
+        self._register()
+        digest = b"\x01" * 32
+        cases = (
+            (
+                "known email",
+                lambda: authenticate_user(
+                    email="alice@example.com", password="wrong-password"
+                ),
+                InvalidCredentials,
+            ),
+            (
+                "unknown email",
+                lambda: authenticate_user(
+                    email="nobody@example.com", password="correct-horse"
+                ),
+                InvalidCredentials,
+            ),
+            ("duplicate registration", self._register, EmailAlreadyRegistered),
+        )
+        with patch("auth_store.hashlib.pbkdf2_hmac", return_value=digest) as pbkdf2:
+            for name, callback, expected_exception in cases:
+                with self.subTest(case=name):
+                    pbkdf2.reset_mock()
+                    with self.assertRaises(expected_exception):
+                        callback()
+                    self.assertEqual(pbkdf2.call_count, 1)
+
     def test_password_hash_uses_a_random_salt(self) -> None:
         first = _hash_password("correct-horse")
         second = _hash_password("correct-horse")
