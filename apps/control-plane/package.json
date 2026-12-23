@@ -14,7 +14,7 @@
     "dry-run": "node scripts/run.mjs dry-run"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "2.0.3",
+    "@cloudflare/vite-plugin": "2.2.0",
     "@types/node": "26.6.12",
     "cf": "1.1.0",
     "typescript": "7.0.2",
